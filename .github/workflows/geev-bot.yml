@@ -1,0 +1,80 @@
+name: Geev bot
+
+# Runs the bot continuously: each job lives ~5h40 (Actions caps jobs at 6h),
+# then starts the next one. The hourly schedule is only a safety net in case
+# the chain breaks; the concurrency group guarantees a single bot at a time.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 * * * *"
+
+permissions:
+  contents: write   # push the encrypted state to the "state" branch
+  actions: write    # start the next run
+
+concurrency:
+  group: geev-bot
+  cancel-in-progress: false
+
+jobs:
+  bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check secrets
+        id: preflight
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          STATE_KEY: ${{ secrets.STATE_KEY }}
+        run: |
+          if [ -z "$TELEGRAM_TOKEN" ] || [ -z "$STATE_KEY" ]; then
+            echo "::warning::Add the TELEGRAM_TOKEN and STATE_KEY secrets (Settings > Secrets and variables > Actions), then run this workflow again."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Restore encrypted state
+        id: restore
+        if: steps.preflight.outputs.ok == 'true'
+        env:
+          STATE_KEY: ${{ secrets.STATE_KEY }}
+        run: bash .github/scripts/state.sh load
+
+      - name: Run bot
+        id: bot
+        if: steps.preflight.outputs.ok == 'true'
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          STATE_KEY: ${{ secrets.STATE_KEY }}
+          GEEV_MAX_RUNTIME: "20400"
+          GEEV_SAVE_CMD: bash .github/scripts/state.sh save
+          GEEV_POLL_INTERVAL: ${{ vars.GEEV_POLL_INTERVAL || '180' }}
+          GEEV_PAGES: ${{ vars.GEEV_PAGES || '2' }}
+          GEEV_STRICT_KEYWORDS: ${{ vars.GEEV_STRICT_KEYWORDS || '0' }}
+        run: |
+          echo "started=$(date +%s)" >> "$GITHUB_OUTPUT"
+          python3 -u geev_bot.py
+
+      - name: Save encrypted state
+        if: always() && steps.restore.outcome == 'success'
+        env:
+          STATE_KEY: ${{ secrets.STATE_KEY }}
+        run: bash .github/scripts/state.sh save
+
+      - name: Start next run
+        # Only chain if the bot ran for a long time (avoids a fast crash loop).
+        if: success() && steps.preflight.outputs.ok == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STARTED: ${{ steps.bot.outputs.started }}
+        run: |
+          ran=$(( $(date +%s) - STARTED ))
+          if [ "$ran" -lt 1800 ]; then
+            echo "::warning::Bot stopped after ${ran}s; not chaining (hourly schedule will retry)."
+            exit 0
+          fi
+          gh workflow run "${{ github.workflow }}" --ref "${{ github.ref_name }}"

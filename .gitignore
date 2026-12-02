@@ -1,0 +1,7 @@
+.env
+state.json
+state.tmp
+state.enc
+detections.jsonl
+__pycache__/
+*.pyc
