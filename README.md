@@ -94,8 +94,8 @@ current listings and only sends **new** ones. Tap 🔍 to preview the latest one
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `GEEV_POLL_INTERVAL` | `180` | Seconds between checks (min 60). Please stay ≥ 120 to be gentle with Geev. |
-| `GEEV_PAGES` | `2` | Pages of 20 results read per search |
+| `GEEV_POLL_INTERVAL` | `10` | Seconds between checks (min 3). Searches run in parallel. |
+| `GEEV_PAGES` | `1` | Pages of 20 results read per search |
 | `GEEV_STRICT_KEYWORDS` | `0` | `0` = Geev's smart search ("veste" also finds manteaux). `1` = the title must contain the keyword |
 
 ## Files

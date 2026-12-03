@@ -52,8 +52,8 @@ jobs:
           STATE_KEY: ${{ secrets.STATE_KEY }}
           GEEV_MAX_RUNTIME: "20400"
           GEEV_SAVE_CMD: bash .github/scripts/state.sh save
-          GEEV_POLL_INTERVAL: ${{ vars.GEEV_POLL_INTERVAL || '180' }}
-          GEEV_PAGES: ${{ vars.GEEV_PAGES || '2' }}
+          GEEV_POLL_INTERVAL: ${{ vars.GEEV_POLL_INTERVAL || '10' }}
+          GEEV_PAGES: ${{ vars.GEEV_PAGES || '1' }}
           GEEV_STRICT_KEYWORDS: ${{ vars.GEEV_STRICT_KEYWORDS || '0' }}
         run: |
           echo "started=$(date +%s)" >> "$GITHUB_OUTPUT"

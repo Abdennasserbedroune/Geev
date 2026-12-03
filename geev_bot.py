@@ -28,6 +28,7 @@ import os
 import re
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import time
 import traceback
 import unicodedata
@@ -68,8 +69,12 @@ ALLOWED_CHAT_IDS = {
     int(x) for x in re.split(r"[,\s]+", os.environ.get("TELEGRAM_CHAT_ID", ""))
     if re.fullmatch(r"-?\d+", x.strip() or "x")
 }
-POLL_INTERVAL = max(60, int(os.environ.get("GEEV_POLL_INTERVAL", "180")))
-PAGES_PER_SEARCH = max(1, min(5, int(os.environ.get("GEEV_PAGES", "2"))))
+# Vérification toutes les 10 s par défaut (minimum 3 s). Les recherches tournent en
+# parallèle, donc un cycle complet dure ~1-2 s même avec plusieurs alertes.
+POLL_INTERVAL = max(3, int(os.environ.get("GEEV_POLL_INTERVAL", "10")))
+# Les annonces sont triées par date : à 10 s d'intervalle, 1 page suffit.
+PAGES_PER_SEARCH = max(1, min(5, int(os.environ.get("GEEV_PAGES", "1"))))
+WORKERS = max(2, min(16, int(os.environ.get("GEEV_WORKERS", "8"))))
 # 0 = recherche "intelligente" de Geev (veste -> manteau, blouson…)
 # 1 = le titre doit contenir le mot-clé (accents/majuscules ignorés)
 STRICT_KEYWORDS = os.environ.get("GEEV_STRICT_KEYWORDS", "0").strip().lower() in ("1", "true", "yes", "oui")
@@ -241,6 +246,7 @@ BOT_COMMANDS = [
 # ÉTAT
 # ---------------------------------------------------------------------------
 lock = threading.RLock()
+POOL = ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix="geev-io")
 force_check = threading.Event()
 stop_event = threading.Event()
 drafts: dict[int, dict] = {}          # alertes en cours de création (mémoire)
@@ -361,24 +367,30 @@ def geev_search_page(alert: dict, text: str | None, after: str | None = None) ->
     return http_json(url, body, GEEV_HEADERS)
 
 
+def _collect_keyword(alert: dict, text: str | None, pages: int) -> list[dict]:
+    out, after = [], None
+    for _ in range(pages):
+        payload = geev_search_page(alert, text, after)
+        data = payload.get("data") or []
+        for item in data:
+            if not item.get("_id"):
+                continue
+            if STRICT_KEYWORDS and text and fold(text) not in fold(item.get("title")):
+                continue
+            out.append(item)
+        after = (payload.get("paging") or {}).get("after")
+        if not after or not data:
+            break
+    return out
+
+
 def collect_alert_items(alert: dict, pages: int = PAGES_PER_SEARCH) -> dict[str, dict]:
-    """All listings currently matching an alert (union over its keywords)."""
+    """All listings currently matching an alert (union over its keywords, fetched in parallel)."""
+    keywords = alert.get("keywords") or [None]
     found: dict[str, dict] = {}
-    for text in (alert.get("keywords") or [None]):
-        after = None
-        for _ in range(pages):
-            payload = geev_search_page(alert, text, after)
-            for item in payload.get("data") or []:
-                if not item.get("_id"):
-                    continue
-                if STRICT_KEYWORDS and text and fold(text) not in fold(item.get("title")):
-                    continue
-                found.setdefault(item["_id"], item)
-            after = (payload.get("paging") or {}).get("after")
-            if not after or len(payload.get("data") or []) == 0:
-                break
-            time.sleep(0.6)
-        time.sleep(0.6)
+    for items in POOL.map(lambda t: _collect_keyword(alert, t, pages), keywords):
+        for item in items:
+            found.setdefault(item["_id"], item)
     return found
 
 
@@ -391,8 +403,43 @@ def geev_details(item_id: str) -> dict:
 
 
 def is_available(item: dict) -> bool:
-    return (item.get("available", True) and not item.get("reserved")
-            and not item.get("closed") and not item.get("given"))
+    """Still worth notifying. Reserved items ARE sent (flagged 🔒), given/closed are not."""
+    return (item.get("available", True) and not item.get("closed") and not item.get("given"))
+
+
+def is_reserved(item: dict, det: dict | None = None) -> bool:
+    return bool(item.get("reserved") or (det or {}).get("reserved"))
+
+
+_CONTACT_KEY = re.compile(r"contact|request|interest|demand|conversation|discussion|candidate|asker|chat", re.I)
+_logged_keys = False
+
+
+def contact_count(item: dict, det: dict | None = None) -> int | None:
+    """How many people already contacted the giver, or None if Geev doesn't say.
+
+    The exact field name isn't documented, so look for any count/list/flag whose
+    name mentions contacts / requests / interested users / conversations."""
+    global _logged_keys
+    best = None
+    for src in (det or {}, item):
+        for key, val in src.items():
+            if not _CONTACT_KEY.search(key) or key in ("contactable",):
+                continue
+            if isinstance(val, bool):
+                n = 1 if val else 0
+            elif isinstance(val, (int, float)):
+                n = int(val)
+            elif isinstance(val, (list, tuple)):
+                n = len(val)
+            else:
+                continue
+            best = n if best is None else max(best, n)
+    if not _logged_keys:
+        _logged_keys = True
+        keys = sorted({k for k in {**item, **(det or {})} if _CONTACT_KEY.search(k)})
+        log(f"  champs 'contact' vus dans l'API Geev : {keys or 'aucun'}")
+    return best
 
 
 # ---------------------------------------------------------------------------
@@ -601,10 +648,11 @@ def get_profile(chat_id: int) -> dict:
 def radar_items(profile: dict) -> dict:
     found = {}
     base = {"lat": profile["lat"], "lon": profile["lon"], "radius_km": profile["radius_km"]}
-    for wish in profile["wishes"]:
-        found.update(collect_alert_items({**base, "keywords": [wish], "categories": []}))
+    searches = [{**base, "keywords": [w], "categories": []} for w in profile["wishes"]]
     if profile["gems"]:
-        found.update(collect_alert_items({**base, "keywords": [], "categories": GEM_CATEGORIES}))
+        searches.append({**base, "keywords": [], "categories": GEM_CATEGORIES})
+    for items in POOL.map(collect_alert_items, searches):
+        found.update(items)
     return found
 
 
@@ -766,7 +814,7 @@ def run_radar() -> int:
                 if hit:
                     header, urgent, det = hit
                     res = send_listing(chat_id, it, p, header=header, det=det, urgent=urgent)
-                    if urgent:
+                    if urgent and not is_reserved(it, det):
                         queue_urgent(chat_id, it, (res or {}).get("message_id"))
                     sent += 1
                     with lock:
@@ -860,6 +908,13 @@ def send_listing(chat_id: int, item: dict, alert: dict, header: str = "🆕 Nouv
     if any(meta):
         lines.append("🏷 " + " · ".join(m for m in meta if m))
     lines.append(f"⏱ Publiée {time_ago(item.get('creationDateMs'))}")
+    reserved = is_reserved(item, det)
+    contacts = contact_count(item, det)
+    status = ["🔒 RÉSERVÉ" if reserved else "🟢 Disponible"]
+    if contacts is not None:
+        status.append(f"👥 {contacts} personne(s) ont déjà contacté" if contacts
+                      else "✅ Personne n'a encore contacté")
+    lines.append(" · ".join(status))
     if "id" in alert:
         lines.append(f"🔔 {esc(alert_name(alert))}")
 
@@ -874,7 +929,7 @@ def send_listing(chat_id: int, item: dict, alert: dict, header: str = "🆕 Nouv
         caption = head
 
     rows = [[{"text": "👉 Voir l'annonce sur Geev", "url": url}]]
-    if urgent:
+    if urgent and not reserved:
         rows.append([btn("✅ J'ai vu, stop", f"ok:{item_id}")])
     markup = ikb(rows)
     photo = pick_picture(det.get("pictures") or item.get("pictures"))
@@ -928,7 +983,7 @@ HELP = (
     "/pause · /resume — couper / relancer toutes les notifications\n"
     "/status — état du bot\n"
     "/cancel — annuler la création en cours\n\n"
-    f"⏱ Vérification automatique toutes les {POLL_INTERVAL // 60} min."
+    f"⏱ Vérification automatique toutes les {POLL_INTERVAL} s."
 )
 
 
@@ -1157,7 +1212,7 @@ def status_text(chat_id: int) -> str:
         f"Alertes : {active} active(s) / {n}\n"
         f"Annonces envoyées : {hits}\n"
         f"Dernière vérification : {last_s} (#{runtime['checks']})\n"
-        f"Intervalle : {POLL_INTERVAL} s{err}"
+        f"Intervalle : {POLL_INTERVAL} s (dernier cycle : {runtime.get('last_duration', 0):.1f} s){err}"
     )
 
 
@@ -1423,14 +1478,17 @@ def handle_update(update: dict) -> None:
 # BOUCLE DE SURVEILLANCE
 # ---------------------------------------------------------------------------
 def run_check() -> None:
+    started = time.time()
     with lock:
         jobs = [(int(cid), dict(a)) for cid, cd in state["chats"].items()
                 if not cd.get("paused") for a in cd["alerts"] if a.get("active", True)]
+    # Lance toutes les recherches d'alertes en parallèle pendant que le radar tourne.
+    futures = [POOL.submit(collect_alert_items, alert) for _, alert in jobs]
     total_new = run_radar()
     errors = []
-    for chat_id, alert in jobs:
+    for (chat_id, alert), fut in zip(jobs, futures):
         try:
-            items = collect_alert_items(alert)
+            items = fut.result()
         except Exception as e:
             errors.append(f"#{alert['id']}: {e}")
             log(f"  Alerte #{alert['id']} : erreur Geev {e}")
@@ -1442,10 +1500,10 @@ def run_check() -> None:
         to_send = new[-MAX_NOTIFS_PER_CHECK:]
         skipped = len(new) - len(to_send)
         sent = 0
-        for it in to_send:
+        dets = list(POOL.map(lambda i: geev_details(i["_id"]), to_send))
+        for it, det in zip(to_send, dets):
             try:
                 p = get_profile(chat_id)
-                det = geev_details(it["_id"])
                 if not size_ok(it, det, p["sizes"]):
                     continue
                 wish = next((w for w in p["wishes"] if wish_match(w, it, det)), None)
@@ -1453,7 +1511,7 @@ def run_check() -> None:
                     continue  # déjà signalée par le radar
                 res = send_listing(chat_id, it, alert, det=det, urgent=bool(wish),
                                    header=f"🚨🚨 TON ENVIE : {esc(wish.upper())} 🚨🚨" if wish else "🆕 Nouvelle annonce")
-                if wish:
+                if wish and not is_reserved(it, det):
                     queue_urgent(chat_id, it, (res or {}).get("message_id"))
                     with lock:
                         p["seen"] = (p["seen"] + [it["_id"]])[-SEEN_CAP:]
@@ -1462,7 +1520,7 @@ def run_check() -> None:
                 log(f"  >> #{alert['id']} NOUVEAU : {priv(it.get('title'))}")
             except Exception as e:
                 log(f"  envoi échoué ({it.get('_id')}): {e}")
-            time.sleep(0.5)
+            time.sleep(0.05)
         if skipped:
             try:
                 send(chat_id, f"➕ {skipped} autre(s) annonce(s) pour l'alerte #{alert['id']} "
@@ -1478,20 +1536,25 @@ def run_check() -> None:
     save_state()
     runtime["checks"] += 1
     runtime["last_check"] = time.time()
+    runtime["last_duration"] = time.time() - started
     runtime["last_error"] = "; ".join(errors)[:300] if errors else None
-    log(f"Check #{runtime['checks']} OK - {len(jobs)} alerte(s), {total_new} nouvelle(s) annonce(s)")
+    if total_new or runtime["checks"] % 30 == 0:  # évite 1 ligne de log toutes les 10 s
+        log(f"Check #{runtime['checks']} OK ({runtime['last_duration']:.1f}s) - "
+            f"{len(jobs)} alerte(s), {total_new} nouvelle(s) annonce(s)")
 
 
 def poll_loop() -> None:
     time.sleep(2)
     while not stop_event.is_set():
+        t0 = time.time()
         try:
             run_check()
         except Exception as e:
             runtime["last_error"] = str(e)
             log(f"Erreur inattendue : {e}")
             traceback.print_exc()
-        if force_check.wait(timeout=POLL_INTERVAL):
+        # cadence fixe : l'intervalle compte depuis le DÉBUT du cycle
+        if force_check.wait(timeout=max(0.5, POLL_INTERVAL - (time.time() - t0))):
             force_check.clear()
             if not stop_event.is_set():
                 log(">> Vérification manuelle demandée")
