@@ -58,6 +58,20 @@ Optional **variables** (same page, *Variables* tab): `GEEV_POLL_INTERVAL`,
    messages the bot becomes its owner, and the console prints your chat id. Put that
    id in `TELEGRAM_CHAT_ID=` in `.env` so nobody else can ever use the bot.
 
+## Profil, envies et pépites
+
+`/profil` règle ce que tu ne veux surtout pas rater :
+
+- **Tailles** (ex : M, L) : les vêtements qui indiquent clairement une autre taille (ou une taille enfant) sont ignorés.
+- **Envies** (ex : `casque bluetooth`) : cherchées en permanence, même sans alerte. Chaque trouvaille envoie
+  l'annonce puis un rappel toutes les 60 s (10 fois) jusqu'à **✅ J'ai vu** ou `/stop`.
+- **Pépites** : envoie aussi les très bons objets hors de tes filtres (marques connues, casques, téléphones,
+  ordinateurs, consoles, vélos… en bon état). Les très bonnes déclenchent aussi les rappels.
+- **Lieu et rayon** propres au profil.
+
+Réglages facultatifs : `GEEV_URGENT_EVERY` (secondes), `GEEV_URGENT_REPEATS` (0 = pas de rappel).
+Ton profil est stocké dans l'état chiffré, jamais en clair sur GitHub.
+
 ## Using it
 
 | Command | What it does |

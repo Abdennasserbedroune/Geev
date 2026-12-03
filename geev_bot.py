@@ -102,6 +102,25 @@ GEEV_HEADERS = {
     "language": "fr",
 }
 
+# Rappels pour les annonces urgentes (envies du profil + très grosses pépites)
+URGENT_EVERY = max(30, int(os.environ.get("GEEV_URGENT_EVERY", "60") or 60))
+URGENT_REPEATS = max(0, min(30, int(os.environ.get("GEEV_URGENT_REPEATS", "10") or 10)))
+
+SIZES = ["XS", "S", "M", "L", "XL", "XXL"]
+NUMERIC_SIZES = {"34": "XS", "36": "S", "38": "M", "40": "L", "42": "L", "44": "XL", "46": "XXL"}
+ADULT_CLOTHES = {"clothes_women", "clothes_men", "sportwear"}
+GEM_CATEGORIES = ["headphones", "audio", "phone", "computer_tablet", "tv", "video_game",
+                  "smart_device", "photo_video", "bike", "scooter_skate",
+                  "clothes_men", "clothes_women", "shoes_men", "bags", "sportwear", "sport_shoes"]
+HOT_CATEGORIES = {"headphones", "phone", "computer_tablet", "video_game", "bike", "photo_video"}
+BRANDS = ["sony", "bose", "apple", "airpods", "jbl", "sennheiser", "marshall", "beats",
+          "samsung", "iphone", "ipad", "macbook", "playstation", "ps4", "ps5", "nintendo",
+          "xbox", "dyson", "gopro", "canon", "nikon", "garmin", "logitech", "nike", "adidas",
+          "north face", "levis", "levi's", "lacoste", "ralph lauren", "carhartt", "patagonia",
+          "moncler", "canada goose", "tommy hilfiger"]
+DEFECT_RE = re.compile(r"\b(hs|casse[es]?|ne (fonctionne|marche) (pas|plus)|pour pieces|en panne|defectueux|defectueuse|a reparer)\b")
+ACCESSORY_RE = re.compile(r"\b(coque|housse|etui|chargeur|cable|boite|embouts?|support|protection|notice|pochette|boitier|kit|moto|(ecouteur|oreillette)\b.*\b(droit|gauche))\b")
+
 RADIUS_CHOICES = [1, 2, 5, 10, 20, 30, 50]  # km (Geev accepte 50 km max)
 
 # Catégories Geev (codes de l'API -> libellés FR)
@@ -208,6 +227,8 @@ STATE_LABELS = {
 BOT_COMMANDS = [
     ("new", "Créer une alerte"),
     ("alerts", "Mes alertes"),
+    ("profil", "Mon profil : tailles, envies, pépites"),
+    ("stop", "Arrêter les rappels urgents"),
     ("check", "Vérifier maintenant"),
     ("pause", "Couper les notifications"),
     ("resume", "Relancer les notifications"),
@@ -493,6 +514,271 @@ def summarize_categories(cats) -> str:
 
 
 # ---------------------------------------------------------------------------
+# PROFIL : tailles, envies, pépites
+# ---------------------------------------------------------------------------
+def has_word(text: str, word: str) -> bool:
+    return re.search(rf"(?<![a-z0-9]){re.escape(fold(word))}s?(?![a-z0-9])", text) is not None
+
+
+def item_text(item: dict, det: dict | None = None) -> str:
+    det = det or {}
+    return fold(f"{det.get('title') or item.get('title')} {det.get('description') or item.get('description') or ''}")
+
+
+def size_ok(item: dict, det: dict, sizes: list) -> bool:
+    """False only if a clothing listing clearly states sizes that are not mine."""
+    category = item.get("category")
+    if not sizes:
+        return True
+    if category in ("clothes_kid", "baby_clothes", "shoes_kid"):
+        return False
+    if category not in ADULT_CLOTHES:
+        return True
+    text = item_text(item, det)
+    if re.search(r"\b\d+\s*(ans|mois)\b", text):
+        return False
+    found = set()
+    for chunk in re.findall(r"\b(?:taille|t\.?)\s*:?\s*((?:(?:xxl|xl|xs|s|m|l|\d{2})(?![a-z0-9])[\s/,-]*)+)", text):
+        for tok in re.findall(r"xxl|xl|xs|s|m|l|\d{2}", chunk):
+            size = NUMERIC_SIZES.get(tok) if tok.isdigit() else tok.upper()
+            if size:
+                found.add(size)
+    found |= {t.upper() for t in re.findall(r"(?<![a-z0-9'])(xxl|xl|xs)(?![a-z0-9])", text)}
+    return not found or bool(found & set(sizes))
+
+
+def wish_match(wish: str, item: dict, det: dict | None = None) -> bool:
+    text = item_text(item, det)
+    category = item.get("category")
+    if DEFECT_RE.search(text) or (det or {}).get("state") == "broken":
+        return False
+    words = [w for w in re.split(r"\s+", fold(wish)) if len(w) > 1]
+    for w in words:
+        if w in ("bluetooth", "wireless"):
+            if not any(has_word(text, x) for x in ("bluetooth", "sans fil", "wireless", "airpods")):
+                return False
+        elif w == "casque" and category == "headphones":
+            continue
+        elif not has_word(text, w):
+            return False
+    if "casque" in words and category in ("bike_accessorie", "mountain", "scooter_skate"):
+        return False
+    title = fold(item.get("title"))
+    return not (ACCESSORY_RE.search(title) and not any(ACCESSORY_RE.search(w) for w in words))
+
+
+def gem_score(item: dict, det: dict | None = None) -> int:
+    """How interesting a free listing is. >= 4 : pépite, >= 6 : urgent."""
+    text = item_text(item, det)
+    title = fold(item.get("title"))
+    state_ = (det or {}).get("state")
+    if DEFECT_RE.search(text) or state_ == "broken":
+        return 0
+    score = 0
+    if any(has_word(text, b) for b in BRANDS):
+        score += 3
+    if item.get("category") in HOT_CATEGORIES:
+        score += 2
+    if has_word(text, "bluetooth") or has_word(text, "sans fil"):
+        score += 1
+    if has_word(title, "neuf") or has_word(title, "neuve") or state_ in ("new", "like_new"):
+        score += 1
+    if state_ == "worn":
+        score -= 1
+    if ACCESSORY_RE.search(title):
+        score -= 3
+    return score
+
+
+def get_profile(chat_id: int) -> dict:
+    with lock:
+        return chat_data(chat_id).setdefault("profile", {
+            "sizes": [], "wishes": [], "gems": False, "lat": None, "lon": None,
+            "place": None, "radius_km": 10, "seen": [],
+        })
+
+
+def radar_items(profile: dict) -> dict:
+    found = {}
+    base = {"lat": profile["lat"], "lon": profile["lon"], "radius_km": profile["radius_km"]}
+    for wish in profile["wishes"]:
+        found.update(collect_alert_items({**base, "keywords": [wish], "categories": []}))
+    if profile["gems"]:
+        found.update(collect_alert_items({**base, "keywords": [], "categories": GEM_CATEGORIES}))
+    return found
+
+
+def classify(profile: dict, item: dict):
+    """(header, urgent, details) if the listing deserves a message, else None."""
+    wishes = profile["wishes"]
+    maybe_wish = any(wish_match(w, item) for w in wishes)
+    if not maybe_wish and not wishes and not profile["gems"]:
+        return None
+    if not maybe_wish and gem_score(item) < 2 and item.get("category") != "headphones":
+        return None
+    det = geev_details(item["_id"])
+    if not size_ok(item, det, profile["sizes"]):
+        return None
+    for w in wishes:
+        if wish_match(w, item, det):
+            return f"🚨🚨 TON ENVIE : {esc(w.upper())} 🚨🚨", True, det
+    score = gem_score(item, det)
+    if profile["gems"] and score >= 4:
+        urgent = score >= 6
+        return ("🔥 GROSSE PÉPITE 🔥" if urgent else "💎 Pépite"), urgent, det
+    return None
+
+
+def queue_urgent(chat_id: int, item: dict, message_id) -> None:
+    if not URGENT_REPEATS:
+        return
+    with lock:
+        state.setdefault("urgent", {})[f"{chat_id}:{item['_id']}"] = {
+            "chat": chat_id, "item": item["_id"], "title": item.get("title"),
+            "category": item.get("category"), "message_id": message_id,
+            "left": URGENT_REPEATS, "next": time.time() + URGENT_EVERY,
+        }
+    save_state()
+
+
+def send_reminders() -> None:
+    now = time.time()
+    with lock:
+        due = [(k, dict(u)) for k, u in state.get("urgent", {}).items() if u["next"] <= now]
+    for key, u in due:
+        if chat_data(u["chat"])["paused"]:
+            continue
+        left = u["left"] - 1
+        markup = ikb([[{"text": "👉 Ouvrir", "url": listing_url(u["item"], u["title"], u.get("category"))}],
+                      [btn("✅ J'ai vu, stop", f"ok:{u['item']}")]])
+        try:
+            send(u["chat"], f"⏰🚨 <b>VITE : {esc(u['title'])}</b>\nRappel — encore {left} après celui-ci.",
+                 markup, reply_to_message_id=u.get("message_id"), allow_sending_without_reply=True)
+        except Exception as e:
+            log(f"  rappel échoué : {e}")
+        with lock:
+            live = state.get("urgent", {}).get(key)
+            if live:
+                live.update(left=left, next=time.time() + URGENT_EVERY)
+                if left <= 0:
+                    state["urgent"].pop(key)
+        save_state()
+
+
+def reminder_loop() -> None:
+    while not stop_event.wait(5):
+        try:
+            send_reminders()
+        except Exception as e:
+            log(f"Erreur rappels : {e}")
+
+
+def stop_urgent(chat_id: int, item_id: str | None = None) -> int:
+    with lock:
+        urgent = state.get("urgent", {})
+        keys = [k for k, u in urgent.items()
+                if u["chat"] == chat_id and item_id in (None, u["item"])]
+        for k in keys:
+            urgent.pop(k)
+    if keys:
+        save_state()
+    return len(keys)
+
+
+def profile_text(p: dict) -> str:
+    return ("👤 <b>Mon profil</b>\n"
+            f"👕 Tailles : {', '.join(p['sizes']) or 'toutes'}\n"
+            f"⭐ Envies (urgentes) : {esc(', '.join(p['wishes'])) or '(aucune)'}\n"
+            f"💎 Pépites hors filtres : {'✅ activées' if p['gems'] else '❌ désactivées'}\n"
+            f"📍 {esc(p['place'] or 'lieu à définir')} · {fmt_km(p['radius_km'])}\n\n"
+            f"Une envie trouvée = alerte + {URGENT_REPEATS} rappels (toutes les {URGENT_EVERY}s) "
+            "jusqu'à « J'ai vu ».")
+
+
+def profile_markup(p: dict) -> dict:
+    rows = pairs([btn(("✅ " if x in p["sizes"] else "") + x, f"ps:{x}") for x in SIZES], 3)
+    rows.append([btn("⭐ Modifier mes envies", "pw")])
+    rows.append([btn("💎 Pépites : " + ("ON" if p["gems"] else "OFF"), "pg")])
+    rows.append([btn("📍 Lieu", "pl"), btn("📏 Rayon", "pr")])
+    rows.append([btn("🔍 Chercher maintenant", "pn")])
+    return ikb(rows)
+
+
+def show_profile(chat_id: int) -> None:
+    p = get_profile(chat_id)
+    send(chat_id, profile_text(p), profile_markup(p))
+
+
+def reset_radar(chat_id: int, show: bool = False) -> None:
+    """Record what is already online; optionally preview the best current matches."""
+    p = get_profile(chat_id)
+    if p["lat"] is None:
+        send(chat_id, "📍 Définis d'abord ton lieu dans /profil.")
+        return
+    if not (p["wishes"] or p["gems"]):
+        return
+    try:
+        items = radar_items(p)
+    except Exception as e:
+        send(chat_id, f"⚠️ Erreur Geev : {esc(e)}")
+        return
+    if show:
+        shown = 0
+        for it in sorted(items.values(), key=lambda i: i.get("creationDateMs") or 0, reverse=True):
+            hit = classify(p, it) if is_available(it) else None
+            if hit:
+                send_listing(chat_id, it, p, header="👀 Déjà en ligne · " + hit[0], det=hit[2])
+                shown += 1
+            if shown >= 5:
+                break
+        if not shown:
+            send(chat_id, "Rien d'intéressant en ligne pour l'instant. Je surveille.")
+    with lock:
+        p["seen"] = list(dict.fromkeys(p["seen"] + list(items)))[-SEEN_CAP:]
+        p["ready"] = True
+    save_state()
+
+
+def run_radar() -> int:
+    with lock:
+        jobs = [(int(c), cd["profile"]) for c, cd in state["chats"].items()
+                if not cd.get("paused") and cd.get("profile")
+                and cd["profile"]["lat"] is not None
+                and (cd["profile"]["wishes"] or cd["profile"]["gems"])]
+    sent = 0
+    for chat_id, p in jobs:
+        try:
+            items = radar_items(p)
+        except Exception as e:
+            log(f"  radar : erreur Geev {e}")
+            continue
+        if not p.get("ready"):
+            with lock:
+                p["seen"] = list(items)[-SEEN_CAP:]
+                p["ready"] = True
+            continue
+        seen = set(p["seen"])
+        fresh = [i for k, i in items.items() if k not in seen]
+        first = not p.get("ready")
+        for it in sorted(fresh, key=lambda i: i.get("creationDateMs") or 0):
+            try:
+                hit = classify(p, it) if is_available(it) and not first else None
+                if hit:
+                    header, urgent, det = hit
+                    res = send_listing(chat_id, it, p, header=header, det=det, urgent=urgent)
+                    if urgent:
+                        queue_urgent(chat_id, it, (res or {}).get("message_id"))
+                    sent += 1
+                    with lock:
+                        p["sent"] = (p.get("sent", []) + [it["_id"]])[-500:]
+                with lock:
+                    p["seen"] = (p["seen"] + [it["_id"]])[-SEEN_CAP:]
+            except Exception as e:
+                log(f"  radar : envoi échoué {e}")
+    return sent
+
+
+# ---------------------------------------------------------------------------
 # TELEGRAM
 # ---------------------------------------------------------------------------
 class TelegramError(Exception):
@@ -547,9 +833,10 @@ def pairs(buttons, n=2):
 REMOVE_KB = {"remove_keyboard": True}
 
 
-def send_listing(chat_id: int, item: dict, alert: dict, header: str = "🆕 Nouvelle annonce") -> None:
+def send_listing(chat_id: int, item: dict, alert: dict, header: str = "🆕 Nouvelle annonce",
+                 det: dict | None = None, urgent: bool = False):
     item_id = item["_id"]
-    det = geev_details(item_id)
+    det = geev_details(item_id) if det is None else det
     title = det.get("title") or item.get("title") or "(sans titre)"
     desc = (det.get("description") or item.get("description") or "").strip()
     category = item.get("category") or det.get("categoryLvl2")
@@ -573,7 +860,8 @@ def send_listing(chat_id: int, item: dict, alert: dict, header: str = "🆕 Nouv
     if any(meta):
         lines.append("🏷 " + " · ".join(m for m in meta if m))
     lines.append(f"⏱ Publiée {time_ago(item.get('creationDateMs'))}")
-    lines.append(f"🔔 {esc(alert_name(alert))}")
+    if "id" in alert:
+        lines.append(f"🔔 {esc(alert_name(alert))}")
 
     head = "\n".join(lines)
     room = 1000 - len(head)
@@ -585,16 +873,18 @@ def send_listing(chat_id: int, item: dict, alert: dict, header: str = "🆕 Nouv
     else:
         caption = head
 
-    markup = ikb([[{"text": "👉 Voir l'annonce sur Geev", "url": url}]])
+    rows = [[{"text": "👉 Voir l'annonce sur Geev", "url": url}]]
+    if urgent:
+        rows.append([btn("✅ J'ai vu, stop", f"ok:{item_id}")])
+    markup = ikb(rows)
     photo = pick_picture(det.get("pictures") or item.get("pictures"))
     if photo:
         try:
-            tg("sendPhoto", chat_id=chat_id, photo=photo, caption=caption,
-               parse_mode="HTML", reply_markup=markup)
-            return
+            return tg("sendPhoto", chat_id=chat_id, photo=photo, caption=caption,
+                      parse_mode="HTML", reply_markup=markup)
         except TelegramError as e:
             log(f"  sendPhoto a échoué ({e}), envoi en texte")
-    send(chat_id, caption, markup)
+    return send(chat_id, caption, markup)
 
 
 # ---------------------------------------------------------------------------
@@ -631,6 +921,8 @@ HELP = (
     "<b>Commandes</b>\n"
     "/new — créer une alerte (mots-clés, catégories, lieu, périmètre)\n"
     "   ↳ raccourci : <code>/new veste, manteau</code>\n"
+    "/profil — tailles, envies urgentes, pépites\n"
+    "/stop — arrêter les rappels urgents\n"
     "/alerts — gérer mes alertes (pause, rayon, suppression, aperçu)\n"
     "/check — vérifier tout de suite\n"
     "/pause · /resume — couper / relancer toutes les notifications\n"
@@ -746,6 +1038,17 @@ def ask_radius(chat_id: int, prefix: str = "rad", text: str | None = None) -> No
 
 def set_draft_location(chat_id: int, loc: dict) -> None:
     d = drafts[chat_id]
+    if d.get("profile"):
+        drafts.pop(chat_id)
+        p = get_profile(chat_id)
+        with lock:
+            p.update(lat=loc["lat"], lon=loc["lon"], place=loc["place"], ready=False)
+            chat_data(chat_id)["last_location"] = {k: loc[k] for k in ("lat", "lon", "place")}
+        save_state()
+        send(chat_id, f"📍 Lieu : <b>{esc(loc['place'])}</b>", REMOVE_KB)
+        reset_radar(chat_id)
+        show_profile(chat_id)
+        return
     d.update(lat=loc["lat"], lon=loc["lon"], place=loc["place"])
     with lock:
         chat_data(chat_id)["last_location"] = {k: loc[k] for k in ("lat", "lon", "place")}
@@ -875,6 +1178,11 @@ def handle_message(msg: dict) -> None:
             send(chat_id, HELP)
         elif cmd == "/new":
             start_draft(chat_id, arg)
+        elif cmd == "/profil":
+            drafts.pop(chat_id, None)
+            show_profile(chat_id)
+        elif cmd == "/stop":
+            send(chat_id, f"🔕 {stop_urgent(chat_id)} rappel(s) arrêté(s).")
         elif cmd == "/alerts":
             list_alerts(chat_id)
         elif cmd == "/check":
@@ -902,6 +1210,16 @@ def handle_message(msg: dict) -> None:
         return
 
     step = d["step"]
+    if step == "wishes":
+        drafts.pop(chat_id, None)
+        p = get_profile(chat_id)
+        with lock:
+            p["wishes"] = [] if fold(text) in ("aucune", "rien") else parse_keywords(text)
+            p["ready"] = False
+        save_state()
+        reset_radar(chat_id, show=True)
+        show_profile(chat_id)
+        return
     if step == "keywords":
         kws = parse_keywords(text)
         if not kws:
@@ -954,6 +1272,48 @@ def handle_callback(cq: dict) -> None:
     if chat_id is None or not authorized(chat_id):
         return
     d = drafts.get(chat_id)
+
+    # --- profil et rappels ----------------------------------------------
+    if data.startswith("ok:"):
+        stop_urgent(chat_id, data[3:])
+        send(chat_id, "✅ Rappels arrêtés pour cette annonce.")
+        return
+    if data.startswith(("ps:", "prr:")) or data in ("pw", "pg", "pl", "pr", "pn"):
+        p = get_profile(chat_id)
+        if data.startswith("ps:"):
+            with lock:
+                x = data[3:]
+                p["sizes"].remove(x) if x in p["sizes"] else p["sizes"].append(x)
+            save_state()
+            edit(chat_id, mid, profile_text(p), profile_markup(p))
+        elif data == "pg":
+            with lock:
+                p["gems"] = not p["gems"]
+                p["ready"] = False
+            save_state()
+            edit(chat_id, mid, profile_text(p), profile_markup(p))
+            if p["gems"]:
+                reset_radar(chat_id, show=True)
+        elif data == "pw":
+            drafts[chat_id] = {"step": "wishes"}
+            send(chat_id, "⭐ Envoie tes envies séparées par des virgules\n"
+                          "(ex : <code>casque bluetooth, doudoune</code>) — ou <code>aucune</code>.")
+        elif data == "pl":
+            drafts[chat_id] = {"step": "location", "profile": True}
+            ask_location(chat_id)
+            drafts[chat_id]["profile"] = True
+        elif data == "pr":
+            ask_radius(chat_id, prefix="prr", text="📏 Rayon de ton profil ?")
+        elif data.startswith("prr:"):
+            with lock:
+                p["radius_km"] = float(data[4:])
+                p["ready"] = False
+            save_state()
+            reset_radar(chat_id)
+            edit(chat_id, mid, profile_text(p), profile_markup(p))
+        elif data == "pn":
+            reset_radar(chat_id, show=True)
+        return
 
     # --- wizard ---------------------------------------------------------
     if data == "kw:none":
@@ -1066,7 +1426,7 @@ def run_check() -> None:
     with lock:
         jobs = [(int(cid), dict(a)) for cid, cd in state["chats"].items()
                 if not cd.get("paused") for a in cd["alerts"] if a.get("active", True)]
-    total_new = 0
+    total_new = run_radar()
     errors = []
     for chat_id, alert in jobs:
         try:
@@ -1084,7 +1444,19 @@ def run_check() -> None:
         sent = 0
         for it in to_send:
             try:
-                send_listing(chat_id, it, alert)
+                p = get_profile(chat_id)
+                det = geev_details(it["_id"])
+                if not size_ok(it, det, p["sizes"]):
+                    continue
+                wish = next((w for w in p["wishes"] if wish_match(w, it, det)), None)
+                if it["_id"] in p.get("sent", []):
+                    continue  # déjà signalée par le radar
+                res = send_listing(chat_id, it, alert, det=det, urgent=bool(wish),
+                                   header=f"🚨🚨 TON ENVIE : {esc(wish.upper())} 🚨🚨" if wish else "🆕 Nouvelle annonce")
+                if wish:
+                    queue_urgent(chat_id, it, (res or {}).get("message_id"))
+                    with lock:
+                        p["seen"] = (p["seen"] + [it["_id"]])[-SEEN_CAP:]
                 sent += 1
                 log_detection(chat_id, alert, it)
                 log(f"  >> #{alert['id']} NOUVEAU : {priv(it.get('title'))}")
@@ -1158,6 +1530,7 @@ def main() -> None:
     poller = threading.Thread(target=poll_loop, daemon=True, name="geev-poll")
     poller.start()
     threading.Thread(target=persist_loop, daemon=True, name="geev-persist").start()
+    threading.Thread(target=reminder_loop, daemon=True, name="geev-remind").start()
 
     deadline = time.time() + MAX_RUNTIME if MAX_RUNTIME else None
     offset = None
